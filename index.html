@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>산타 힘내</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #0b1530;
+    font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+    color: #fff;
+    user-select: none; -webkit-user-select: none;
+    touch-action: none; -webkit-tap-highlight-color: transparent;
+  }
+  canvas { display: block; width: 100%; height: 100%; }
+
+  #hud {
+    position: fixed; top: 0; left: 0; right: 0;
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 14px 18px; pointer-events: none;
+    font-weight: 700; font-size: 18px;
+    text-shadow: 0 2px 6px rgba(0,0,0,.5);
+  }
+  #hud .lives { letter-spacing: 3px; font-size: 20px; }
+  #hud .best { font-size: 14px; opacity: .8; font-weight: 500; }
+  .hidden { display: none !important; }
+
+  .overlay {
+    position: fixed; inset: 0;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 14px; text-align: center; padding: 24px;
+    background: rgba(8, 16, 40, .55);
+    backdrop-filter: blur(3px); -webkit-backdrop-filter: blur(3px);
+  }
+  .overlay h1 { font-size: clamp(28px, 7vw, 44px); line-height: 1.2; }
+  .overlay p { font-size: 16px; opacity: .9; line-height: 1.6; }
+  .overlay .big { font-size: 22px; font-weight: 700; }
+  .overlay .newbest { color: #ffd76a; font-weight: 700; }
+  button {
+    margin-top: 8px; padding: 14px 40px; border: 0; border-radius: 999px;
+    font-size: 20px; font-weight: 800; color: #fff; cursor: pointer;
+    background: linear-gradient(180deg, #e63946, #b61f2c);
+    box-shadow: 0 6px 0 #7d121c, 0 10px 20px rgba(0,0,0,.35);
+    font-family: inherit;
+  }
+  button:active { transform: translateY(4px); box-shadow: 0 2px 0 #7d121c; }
+  .hint { font-size: 13px !important; opacity: .7 !important; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+
+<div id="hud" class="hidden">
+  <div>⭐ <span id="score">0</span> <span class="best">(최고 <span id="bestHud">0</span>)</span></div>
+  <div class="lives" id="lives"></div>
+</div>
+
+<div id="startScreen" class="overlay">
+  <h1>🎅 산타 힘내 ❄️</h1>
+  <p>하늘에서 떨어지는 눈덩이를 피하세요!<br>1초 버틸 때마다 1점, 10점마다 눈덩이가 빨라져요.</p>
+  <p class="hint">PC: ← → 방향키 · 모바일: 화면 왼쪽/오른쪽 누르기</p>
+  <p>최고 점수: <b id="bestStart">0</b></p>
+  <button id="startBtn">시작하기</button>
+</div>
+
+<div id="overScreen" class="overlay hidden">
+  <h1>게임 오버 ☃️</h1>
+  <p class="big">점수: <span id="finalScore">0</span></p>
+  <p>최고 점수: <b id="bestOver">0</b></p>
+  <p id="newBest" class="newbest hidden">🎉 새 최고 기록!</p>
+  <button id="retryBtn">다시하기</button>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  const $ = id => document.getElementById(id);
+  const hud = $('hud'), scoreEl = $('score'), livesEl = $('lives'), bestHud = $('bestHud');
+  const startScreen = $('startScreen'), overScreen = $('overScreen');
+
+  // ---- 설정 ----
+  const MAX_LIVES = 3;
+  const BASE_FALL_SPEED = 260;   // px/s (화면 높이 800 기준, 화면에 맞게 보정)
+  const SPAWN_INTERVAL = 0.45;   // 초
+  const PLAYER_SPEED = 520;      // px/s
+  const INVINCIBLE_TIME = 1.2;   // 맞은 뒤 무적 시간(초)
+  const BEST_KEY = 'santa-snowball-best';
+
+  // ---- 최고 점수 저장 ----
+  function loadBest() {
+    try { return parseInt(localStorage.getItem(BEST_KEY), 10) || 0; } catch (e) { return memBest; }
+  }
+  function saveBest(v) {
+    memBest = v;
+    try { localStorage.setItem(BEST_KEY, String(v)); } catch (e) {}
+  }
+  let memBest = 0;
+  let best = loadBest();
+
+  // ---- 화면 크기 ----
+  let W = 0, H = 0, scale = 1, dpr = 1;
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    canvas.width = W * dpr; canvas.height = H * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    scale = Math.max(0.7, Math.min(1.4, H / 800));
+    if (player) {
+      player.size = 56 * scale;
+      player.y = H - player.size * 0.9 - 20;
+      player.x = Math.max(player.size / 2, Math.min(W - player.size / 2, player.x));
+    }
+    makeBgFlakes();
+  }
+
+  // ---- 배경 눈송이 (장식) ----
+  let bgFlakes = [];
+  function makeBgFlakes() {
+    const n = Math.round((W * H) / 9000);
+    bgFlakes = Array.from({ length: n }, () => ({
+      x: Math.random() * W, y: Math.random() * H,
+      r: Math.random() * 1.8 + 0.6,
+      vy: Math.random() * 25 + 15, drift: Math.random() * Math.PI * 2
+    }));
+  }
+
+  // ---- 게임 상태 ----
+  let state = 'ready'; // ready | playing | over
+  let player = null;
+  let balls = [];
+  let score = 0, lives = MAX_LIVES;
+  let survive = 0, spawnTimer = 0, invincible = 0, shake = 0;
+  const keys = { left: false, right: false };
+  const touch = { left: false, right: false };
+
+  function speedMultiplier() {
+    return Math.pow(1.1, Math.floor(score / 10)); // 10점마다 10% 증가
+  }
+
+  function resetGame() {
+    player = { x: W / 2, y: 0, size: 56 * scale, facing: 1 };
+    player.y = H - player.size * 0.9 - 20;
+    balls = [];
+    score = 0; lives = MAX_LIVES;
+    survive = 0; spawnTimer = 0; invincible = 0; shake = 0;
+    updateHud();
+  }
+
+  function updateHud() {
+    scoreEl.textContent = score;
+    bestHud.textContent = Math.max(best, score);
+    livesEl.textContent = '❤️'.repeat(lives) + '🤍'.repeat(MAX_LIVES - lives);
+  }
+
+  function spawnBall() {
+    const r = (Math.random() * 12 + 16) * scale;
+    balls.push({
+      x: r + Math.random() * (W - r * 2),
+      y: -r,
+      r,
+      vy: BASE_FALL_SPEED * scale * (0.8 + Math.random() * 0.45),
+      rot: Math.random() * Math.PI * 2,
+      vr: (Math.random() - 0.5) * 3
+    });
+  }
+
+  function startGame() {
+    resetGame();
+    state = 'playing';
+    startScreen.classList.add('hidden');
+    overScreen.classList.add('hidden');
+    hud.classList.remove('hidden');
+  }
+
+  function gameOver() {
+    state = 'over';
+    const isNew = score > best;
+    if (isNew) { best = score; saveBest(best); }
+    $('finalScore').textContent = score;
+    $('bestOver').textContent = best;
+    $('newBest').classList.toggle('hidden', !isNew);
+    overScreen.classList.remove('hidden');
+    keys.left = keys.right = touch.left = touch.right = false;
+  }
+
+  // ---- 업데이트 ----
+  function update(dt) {
+    // 배경 눈은 항상 내림
+    for (const f of bgFlakes) {
+      f.drift += dt;
+      f.y += f.vy * dt;
+      f.x += Math.sin(f.drift) * 10 * dt;
+      if (f.y > H) { f.y = -5; f.x = Math.random() * W; }
+    }
+    if (shake > 0) shake = Math.max(0, shake - dt);
+    if (state !== 'playing') return;
+
+    // 이동
+    const dir = (keys.right || touch.right ? 1 : 0) - (keys.left || touch.left ? 1 : 0);
+    if (dir !== 0) player.facing = dir;
+    player.x += dir * PLAYER_SPEED * scale * dt;
+    const half = player.size * 0.4;
+    player.x = Math.max(half, Math.min(W - half, player.x));
+
+    // 점수: 1초마다 1점
+    survive += dt;
+    while (survive >= 1) {
+      survive -= 1;
+      score++;
+      updateHud();
+    }
+
+    // 눈덩이 생성
+    spawnTimer += dt;
+    while (spawnTimer >= SPAWN_INTERVAL) {
+      spawnTimer -= SPAWN_INTERVAL;
+      spawnBall();
+    }
+
+    // 눈덩이 이동 + 충돌
+    const mult = speedMultiplier();
+    if (invincible > 0) invincible -= dt;
+    const pcx = player.x, pcy = player.y + player.size * 0.05;
+    const pr = player.size * 0.36; // 히트박스는 살짝 작게(관대하게)
+
+    for (let i = balls.length - 1; i >= 0; i--) {
+      const b = balls[i];
+      b.y += b.vy * mult * dt;
+      b.rot += b.vr * dt;
+      if (b.y - b.r > H) { balls.splice(i, 1); continue; }
+
+      if (invincible <= 0) {
+        const dx = b.x - pcx, dy = b.y - pcy;
+        if (dx * dx + dy * dy < (b.r + pr) * (b.r + pr)) {
+          balls.splice(i, 1);
+          lives--;
+          invincible = INVINCIBLE_TIME;
+          shake = 0.3;
+          updateHud();
+          if (lives <= 0) { gameOver(); return; }
+        }
+      }
+    }
+  }
+
+  // ---- 그리기 ----
+  function drawBackground() {
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#0b1530');
+    g.addColorStop(0.6, '#1d3a6b');
+    g.addColorStop(1, '#3a5f94');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+
+    // 달
+    ctx.fillStyle = 'rgba(255, 248, 220, 0.9)';
+    ctx.beginPath();
+    ctx.arc(W * 0.82, H * 0.14, 34 * scale, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255, 248, 220, 0.08)';
+    ctx.beginPath();
+    ctx.arc(W * 0.82, H * 0.14, 70 * scale, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 배경 눈송이
+    ctx.fillStyle = 'rgba(255,255,255,0.75)';
+    for (const f of bgFlakes) {
+      ctx.beginPath();
+      ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 눈 언덕(바닥)
+    const groundY = H - 22;
+    ctx.fillStyle = '#eef5ff';
+    ctx.beginPath();
+    ctx.moveTo(0, H);
+    ctx.lineTo(0, groundY);
+    for (let x = 0; x <= W; x += 20) {
+      ctx.lineTo(x, groundY - Math.sin(x * 0.015) * 6 - 4);
+    }
+    ctx.lineTo(W, H);
+    ctx.closePath();
+    ctx.fill();
+
+    // 작은 나무들
+    const treeCount = Math.max(3, Math.floor(W / 220));
+    for (let i = 0; i < treeCount; i++) {
+      const tx = (i + 0.5) * (W / treeCount) + (i % 2 ? 30 : -30);
+      drawTree(tx, groundY - 2, 26 * scale);
+    }
+  }
+
+  function drawTree(x, y, s) {
+    ctx.fillStyle = 'rgba(20, 60, 50, 0.55)';
+    for (let i = 0; i < 3; i++) {
+      const w = s * (1.1 - i * 0.25), top = y - s * (0.7 + i * 0.6);
+      ctx.beginPath();
+      ctx.moveTo(x, top - s * 0.6);
+      ctx.lineTo(x - w, top + s * 0.4);
+      ctx.lineTo(x + w, top + s * 0.4);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  function drawBall(b) {
+    ctx.save();
+    ctx.translate(b.x, b.y);
+    ctx.rotate(b.rot);
+    const g = ctx.createRadialGradient(-b.r * 0.35, -b.r * 0.35, b.r * 0.1, 0, 0, b.r);
+    g.addColorStop(0, '#ffffff');
+    g.addColorStop(0.7, '#e3eefc');
+    g.addColorStop(1, '#a9c2e6');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(0, 0, b.r, 0, Math.PI * 2);
+    ctx.fill();
+    // 울퉁불퉁 질감
+    ctx.fillStyle = 'rgba(160, 190, 230, 0.5)';
+    ctx.beginPath(); ctx.arc(b.r * 0.3, b.r * 0.25, b.r * 0.18, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(-b.r * 0.2, b.r * 0.45, b.r * 0.12, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+
+  function drawPlayer() {
+    if (!player) return;
+    // 무적 중 깜빡임
+    if (invincible > 0 && Math.floor(invincible * 10) % 2 === 0) return;
+    // 그림자
+    ctx.fillStyle = 'rgba(30, 50, 90, 0.25)';
+    ctx.beginPath();
+    ctx.ellipse(player.x, H - 24, player.size * 0.38, player.size * 0.1, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // 산타 이모지
+    ctx.save();
+    ctx.translate(player.x, player.y);
+    ctx.scale(-player.facing, 1); // 이동 방향 바라보기
+    ctx.font = `${player.size}px "Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('🎅', 0, 0);
+    ctx.restore();
+  }
+
+  function drawTouchHint() {
+    if (state !== 'playing') return;
+    ctx.fillStyle = 'rgba(255,255,255,0.06)';
+    if (touch.left) ctx.fillRect(0, 0, W / 2, H);
+    if (touch.right) ctx.fillRect(W / 2, 0, W / 2, H);
+  }
+
+  function draw() {
+    ctx.save();
+    if (shake > 0) {
+      const m = shake * 20;
+      ctx.translate((Math.random() - 0.5) * m, (Math.random() - 0.5) * m);
+    }
+    drawBackground();
+    drawTouchHint();
+    for (const b of balls) drawBall(b);
+    if (state !== 'ready') drawPlayer();
+    ctx.restore();
+
+    // 맞았을 때 붉은 플래시
+    if (shake > 0) {
+      ctx.fillStyle = `rgba(230, 57, 70, ${shake * 0.8})`;
+      ctx.fillRect(0, 0, W, H);
+    }
+  }
+
+  // ---- 루프 ----
+  let last = performance.now();
+  function loop(now) {
+    const dt = Math.min(0.05, (now - last) / 1000); // 탭 전환 등으로 큰 dt 방지
+    last = now;
+    update(dt);
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  // ---- 입력: 키보드 ----
+  window.addEventListener('keydown', e => {
+    if (e.key === 'ArrowLeft') { keys.left = true; e.preventDefault(); }
+    if (e.key === 'ArrowRight') { keys.right = true; e.preventDefault(); }
+    if ((e.key === 'Enter' || e.key === ' ') && state !== 'playing') { e.preventDefault(); startGame(); }
+  });
+  window.addEventListener('keyup', e => {
+    if (e.key === 'ArrowLeft') keys.left = false;
+    if (e.key === 'ArrowRight') keys.right = false;
+  });
+  window.addEventListener('blur', () => {
+    keys.left = keys.right = touch.left = touch.right = false;
+  });
+
+  // ---- 입력: 터치 (화면 좌/우 절반) ----
+  function updateTouches(e) {
+    touch.left = touch.right = false;
+    for (const t of e.touches) {
+      if (t.clientX < W / 2) touch.left = true; else touch.right = true;
+    }
+  }
+  canvas.addEventListener('touchstart', e => { e.preventDefault(); updateTouches(e); }, { passive: false });
+  canvas.addEventListener('touchmove', e => { e.preventDefault(); updateTouches(e); }, { passive: false });
+  canvas.addEventListener('touchend', e => { e.preventDefault(); updateTouches(e); }, { passive: false });
+  canvas.addEventListener('touchcancel', e => { updateTouches(e); });
+
+  // 마우스로도 좌/우 클릭 유지 가능 (PC 보조)
+  let mouseDown = false;
+  canvas.addEventListener('mousedown', e => {
+    mouseDown = true;
+    touch.left = e.clientX < W / 2; touch.right = !touch.left;
+  });
+  window.addEventListener('mouseup', () => {
+    if (mouseDown) { mouseDown = false; touch.left = touch.right = false; }
+  });
+
+  // ---- 버튼 ----
+  $('startBtn').addEventListener('click', startGame);
+  $('retryBtn').addEventListener('click', startGame);
+
+  // ---- 초기화 ----
+  $('bestStart').textContent = best;
+  window.addEventListener('resize', resize);
+  resize();
+  resetGame();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
